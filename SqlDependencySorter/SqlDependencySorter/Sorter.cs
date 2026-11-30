@@ -6,6 +6,7 @@ using System.Net;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Threading.Tasks;
+using System.Xml.Linq;
 using static System.Net.Mime.MediaTypeNames;
 
 namespace SqlDependencySorter
@@ -49,7 +50,11 @@ namespace SqlDependencySorter
                 if (file.encoding != null)
                 {
                     var lines = File.ReadAllLines(file.fileName, file.encoding);
-                    list.AddRange(ReadSqlFile(lines, file.fileName));
+                    var obj = ReadSqlFile(lines, file.fileName);
+                    if (obj != null)
+                    {
+                        list.Add(obj);
+                    }
                 }
             }
 
@@ -108,65 +113,104 @@ namespace SqlDependencySorter
         }
 
 
-        private static List<DbObject> ReadSqlFile(string[] lines, string filePath)
+        private static DbObject? ReadSqlFile(string[] lines, string filePath)
         {
-            List<DbObject> list = new List<DbObject>();
-
+            // 1ファイル＝先頭のCREATE文1つを、そのファイルの主オブジェクトとして扱う。
+            // (プロシージャ本体内の一時テーブル等は無視され、出力の二重書き出しも防げる)
             foreach (var line in lines)
             {
                 var upperLine = line.ToUpper();
 
                 if (upperLine.Contains("DROP ")) { continue; }
 
-                if (upperLine.Contains("CREATE ") || upperLine.Contains("OR REPLACE "))
+                if (!upperLine.Contains("CREATE ") && !upperLine.Contains("OR REPLACE ")) { continue; }
+
+                if (upperLine.Contains(" TABLE "))
                 {
-                    if (upperLine.Contains(" VIEW "))
-                    {
-                        const string TYPE_TEXT = " VIEW ";
-                        int startIdx = upperLine.IndexOf(TYPE_TEXT) + TYPE_TEXT.Length;
+                    string tableName = ExtractObjectName(line, " TABLE ", skipIfNotExists: true);
+                    return new DbObject { ObjectType = DbObjectTypes.Table, Name = tableName, DeclaredFilePath = filePath };
+                }
+                else if (upperLine.Contains(" VIEW "))
+                {
+                    const string TYPE_TEXT = " VIEW ";
+                    int startIdx = upperLine.IndexOf(TYPE_TEXT) + TYPE_TEXT.Length;
 
-                        int endIdx = upperLine.IndexOf(" AS ", startIdx);
-                        if (endIdx == -1) { endIdx = upperLine.Length; }
-                        string viewName = line.Substring(startIdx, endIdx - startIdx).Trim();
-                        list.Add(new DbObject { ObjectType = DbObjectTypes.View, Name = viewName, DeclaredFilePath = filePath });
+                    int endIdx = upperLine.IndexOf(" AS ", startIdx);
+                    if (endIdx == -1) { endIdx = upperLine.Length; }
+                    string viewName = line.Substring(startIdx, endIdx - startIdx).Trim();
+                    return new DbObject { ObjectType = DbObjectTypes.View, Name = viewName, DeclaredFilePath = filePath };
+                }
+                else if (upperLine.Contains(" PROCEDURE "))
+                {
+                    const string TYPE_TEXT = " PROCEDURE ";
+                    int startIdx = upperLine.IndexOf(TYPE_TEXT) + TYPE_TEXT.Length;
+                    int endIdx = upperLine.IndexOf("(", startIdx);
+                    if (endIdx == -1) { endIdx = upperLine.Length; }
 
-                    }
-                    else if (upperLine.Contains(" PROCEDURE "))
-                    {
-                        const string TYPE_TEXT = " PROCEDURE ";
-                        int startIdx = upperLine.IndexOf(TYPE_TEXT) + TYPE_TEXT.Length;
-                        int endIdx = upperLine.IndexOf("(", startIdx);
+                    string funcName = line.Substring(startIdx, endIdx - startIdx).Trim();
+                    return new DbObject { ObjectType = DbObjectTypes.Procedure, Name = funcName, DeclaredFilePath = filePath };
+                }
+                else if (upperLine.Contains(" FUNCTION "))
+                {
+                    const string TYPE_TEXT = " FUNCTION ";
+                    int startIdx = upperLine.IndexOf(TYPE_TEXT) + TYPE_TEXT.Length;
+                    int endIdx = upperLine.IndexOf("(", startIdx);
+                    if (endIdx == -1) { endIdx = upperLine.Length; }
 
-                        string funcName = line.Substring(startIdx, endIdx - startIdx).Trim();
-                        list.Add(new DbObject { ObjectType = DbObjectTypes.Procedure, Name = funcName, DeclaredFilePath = filePath });
+                    string funcName = line.Substring(startIdx, endIdx - startIdx).Trim();
+                    return new DbObject { ObjectType = DbObjectTypes.Function, Name = funcName, DeclaredFilePath = filePath };
+                }
+                else if (upperLine.Contains(" TRIGGER "))
+                {
+                    const string TYPE_TEXT = " TRIGGER ";
+                    int startIdx = upperLine.IndexOf(TYPE_TEXT) + TYPE_TEXT.Length;
+                    int endIdx = upperLine.IndexOf(" ", startIdx);
+                    if (endIdx == -1) { endIdx = upperLine.Length; }
 
-
-                    }
-                    else if (upperLine.Contains(" FUNCTION "))
-                    {
-                        const string TYPE_TEXT = " FUNCTION ";
-                        int startIdx = upperLine.IndexOf(TYPE_TEXT) + TYPE_TEXT.Length;
-                        int endIdx = upperLine.IndexOf("(", startIdx);
-
-                        string funcName = line.Substring(startIdx, endIdx - startIdx).Trim();
-                        list.Add(new DbObject { ObjectType = DbObjectTypes.Procedure, Name = funcName, DeclaredFilePath = filePath });
-
-
-                    }
-                    else if (upperLine.Contains(" TRIGGER "))
-                    {
-                        const string TYPE_TEXT = " TRIGGER ";
-                        int startIdx = upperLine.IndexOf(TYPE_TEXT) + TYPE_TEXT.Length;
-                        int endIdx = upperLine.IndexOf(" ", startIdx);
-
-                        string triggerName = line.Substring(startIdx, endIdx - startIdx).Trim();
-                        list.Add(new DbObject { ObjectType = DbObjectTypes.Trigger, Name = triggerName, DeclaredFilePath = filePath });
-
-                    }
+                    string triggerName = line.Substring(startIdx, endIdx - startIdx).Trim();
+                    return new DbObject { ObjectType = DbObjectTypes.Trigger, Name = triggerName, DeclaredFilePath = filePath };
                 }
             }
 
-            return list;
+            return null;
+        }
+
+        /// <summary>
+        /// CREATE文の型キーワード(例 " TABLE ")の後ろからオブジェクト名を切り出す。
+        /// 名前は "(" もしくは空白で終わるものとして扱う。
+        /// </summary>
+        private static string ExtractObjectName(string line, string typeText, bool skipIfNotExists)
+        {
+            var upperLine = line.ToUpper();
+            int startIdx = upperLine.IndexOf(typeText) + typeText.Length;
+
+            // 先頭の空白を読み飛ばす
+            while (startIdx < line.Length && char.IsWhiteSpace(line[startIdx])) { startIdx++; }
+
+            // "IF NOT EXISTS" を読み飛ばす
+            if (skipIfNotExists)
+            {
+                const string IF_NOT_EXISTS = "IF NOT EXISTS";
+                if (startIdx + IF_NOT_EXISTS.Length <= upperLine.Length
+                    && upperLine.Substring(startIdx, IF_NOT_EXISTS.Length) == IF_NOT_EXISTS)
+                {
+                    startIdx += IF_NOT_EXISTS.Length;
+                    while (startIdx < line.Length && char.IsWhiteSpace(line[startIdx])) { startIdx++; }
+                }
+            }
+
+            // オブジェクト名は "(" または空白で終わる
+            int endIdx = line.Length;
+            for (int i = startIdx; i < line.Length; i++)
+            {
+                if (line[i] == '(' || char.IsWhiteSpace(line[i]))
+                {
+                    endIdx = i;
+                    break;
+                }
+            }
+
+            return line.Substring(startIdx, endIdx - startIdx).Trim();
         }
 
         private static void AnalyzeContainsObject(string filePath, string text, ref List<DbObject> list)
@@ -212,5 +256,6 @@ namespace SqlDependencySorter
             return list;
 
         }
+
     }
 }
