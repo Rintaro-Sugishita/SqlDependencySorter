@@ -32,7 +32,7 @@ namespace SqlDependencySorter
             List<(string fileName, Encoding? encoding)> files = new List<(string, Encoding?)>();
             foreach (var directory in s.Directories)
             {
-                files.AddRange(Directory.GetFiles(directory, s.Pattern, s.Option).Select(x => (x, encodingDetector.GetFileEncoding(x))));
+                files.AddRange(Directory.GetFiles(directory, s.Pattern, s.Option).Select(x => (x, (Encoding?)encodingDetector.GetFileEncoding(x))));
             }
 
             return files;
